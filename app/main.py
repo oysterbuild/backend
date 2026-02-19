@@ -14,6 +14,11 @@ from services.plan_service import seed_plans
 from utils.db_setup import get_database
 from fastapi.staticfiles import StaticFiles
 
+import helpers.date_helper
+import helpers.file_helper
+import helpers.string_helper
+import helpers.validation_helper
+
 # from utils import cloudinary
 
 from sqlalchemy.ext.asyncio import AsyncSession
