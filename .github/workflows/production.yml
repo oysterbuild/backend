@@ -1,11 +1,18 @@
 name: Deploy Oysterbuild to Hostinger VPS
 
+# Flow: test → build & push image to Docker Hub → deploy (shared steps in _deploy.yml).
+# Each image is tagged with:  <short sha> (e.g. a1b2c3d)  and  v<run number> (e.g. v42)  and  latest
+# To roll back, use the "Rollback Oysterbuild" workflow (rollback.yml).
+# The previous build-on-VPS workflow is kept at .github/production.yml.backup
+
 on:
   push:
     branches:
       - main
+  workflow_dispatch: # manual redeploy of the latest main
 
 jobs:
+  # ───────────────────────── 1. TEST ─────────────────────────
   test:
     name: Install Dependencies Test
     runs-on: ubuntu-latest
@@ -41,108 +48,63 @@ jobs:
           print("App import successful ✅")
           EOF
 
-  deploy:
-    name: Deploy to Hostinger VPS
+  # ─────────────────── 2. BUILD & PUSH TO DOCKER HUB ───────────────────
+  build:
+    name: Build & Push Image
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      number: ${{ steps.meta.outputs.number }}
+      message_b64: ${{ steps.meta.outputs.message_b64 }}
 
     steps:
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1.0.3
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "number=v${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "message_b64=$(git log -1 --format=%s | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
         with:
-          host: ${{ secrets.PROD_HOSTINGER_HOST }}
-          username: root
-          key: ${{ secrets.PROD_HOSTINGER_SSH_KEY }}
-          port: 22
-          debug: true
-          script: |
-            set -e
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-            # ── 1. docker-rollout plugin (DISABLED) ───────────────────────
-            # docker-rollout briefly runs two app containers simultaneously.
-            # On low-RAM VPSes this causes OOM kills. Re-enable only after
-            # upgrading to at least 2 CPU / 4 GB RAM.
-            #
-            # mkdir -p ~/.docker/cli-plugins
-            # if [ ! -f ~/.docker/cli-plugins/docker-rollout ]; then
-            #   curl -fsSL https://raw.githubusercontent.com/wowu/docker-rollout/main/docker-rollout \
-            #     -o ~/.docker/cli-plugins/docker-rollout
-            #   chmod +x ~/.docker/cli-plugins/docker-rollout
-            # fi
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: false # single-platform manifest, so labels are easy to read back during rollback
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:${{ steps.meta.outputs.tag }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:${{ steps.meta.outputs.number }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-            # ── 2. Sync code ──────────────────────────────────────────────
-            PROJECT_ROOT="/root/app"
-            DOCKER_DIR="app"
-            REPO_URL="https://${{ secrets.GH_PAT }}@github.com/oysterbuild/backend.git"
-
-            echo "Step 1: Syncing Code"
-            if [ ! -d "$PROJECT_ROOT" ]; then
-                echo "Directory $PROJECT_ROOT not found. Cloning repository..."
-                git clone -b main "$REPO_URL" "$PROJECT_ROOT"
-            fi
-
-            cd "$PROJECT_ROOT"
-            echo "Updating code in $(pwd)"
-            git remote set-url origin "$REPO_URL"
-            git fetch origin main
-            git reset --hard origin/main
-
-            echo "Step 2: Moving to Docker directory"
-            # This moves us into /root/app/app
-
-            cd "$DOCKER_DIR"
-            echo "Current directory is: $(pwd)"
-
-            echo "Step 3: Creating .env file"
-            cat > .env <<EOF
-            ASYNC_DATABASE_URL=${{ secrets.PROD_ASYNC_DATABASE_URL }}
-            DATABASE_URL=${{ secrets.PROD_DATABASE_URL }}
-            JWT_SECRET_KEY=${{ secrets.PROD_JWT_SECRET }}
-            JWT_ALGORITHM=${{ secrets.JWT_ALGORITHM }}
-            REDIS_URL=${{ secrets.REDIS_URL }}
-            CLOUDINARY_CLOUD_NAME=${{ secrets.CLOUDINARY_CLOUD_NAME }}
-            CLOUDINARY_API_KEY=${{ secrets.CLOUDINARY_API_KEY }}
-            CLOUDINARY_API_SECRET=${{ secrets.CLOUDINARY_API_SECRET }}
-            RESEND_API_KEY=${{ secrets.RESEND_API_KEY }}
-            RESEND_FROM_EMAIL=${{ secrets.RESEND_FROM_EMAIL }}
-            PAYSTACK_SECRET_KEY=${{ secrets.PROD_PAYSTACK_SECRET_KEY }}
-            PAYSTACK_PUBLIC_KEY=${{ secrets.PROD_PAYSTACK_PUBLIC_KEY }}
-            # STRIPE_SECRET_KEY=${{ secrets.PROD_STRIPE_SECRET_KEY }}
-            # STRIPE_WEBHOOK_SECRET=${{ secrets.PROD_STRIPE_WEBHOOK_SECRET }}
-            ENVIRONMENT=${{ secrets.PROD_ENVIRONMENT }}
-            EOF
-
-            # ── 4. Build new image (old container still serving) ──────────
-            echo "▶ Building..."
-            docker compose build app
-
-            # ── 5. Run migrations (one-shot, before cutover) ──────────────
-            echo "▶ Running migrations..."
-            docker compose run --rm app alembic upgrade head
-            echo "✅ Migrations done"
-
-            # ── 6. Recreate app with brief downtime (NO overlap) ──────────
-            # Standard recreate: stops old container before starting new one.
-            # Downtime is typically 10–30 seconds but is RAM-safe.
-            echo "▶ Recreating app..."
-            docker compose up -d --no-deps --build app
-            echo "✅ App recreated"
-
-            # ── 7. Restart celery worker ──────────────────────────────────
-            echo "▶ Restarting celery..."
-            docker compose up -d --no-deps --build celery
-            echo "✅ Celery worker restarted"
-
-            # ── 8. Restart celery beat ────────────────────────────────────
-            echo "▶ Restarting celery-beat..."
-            docker compose up -d --no-deps --build celery-beat
-            echo "✅ Celery beat restarted"
-
-            # ── 9. Ensure Caddy is running ────────────────────────────────
-            echo "▶ Starting caddy..."
-            docker compose up -d --no-deps caddy
-            echo "✅ Caddy running"
-
-            # ── 10. Cleanup ─────────────────────────────────────────────────
-            docker image prune -f
-            echo "✅ Deployment complete!"
+  # ───────────────────────── 3. DEPLOY ─────────────────────────
+  deploy:
+    name: Deploy
+    needs: build
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      image_tag: ${{ needs.build.outputs.tag }}
+      deploy_number: ${{ needs.build.outputs.number }}
+      deploy_type: deploy
+      migrations: upgrade
+      reason_b64: ${{ needs.build.outputs.message_b64 }}
+    secrets: inherit

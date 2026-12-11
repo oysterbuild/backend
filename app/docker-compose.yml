@@ -1,6 +1,12 @@
 services:
+  # Image name/tag come from .env (written by the deploy workflow):
+  #   DOCKER_IMAGE=<dockerhub-user>/oysterbuild-backend
+  #   IMAGE_TAG=<short commit sha>
+  # Production pulls this image from Docker Hub; "build" is kept for
+  # local/staging builds only.
   app:
     build: .
+    image: ${DOCKER_IMAGE:-oysterbuild-backend}:${IMAGE_TAG:-latest}
     command: gunicorn main:app -k uvicorn.workers.UvicornWorker --workers 3 --bind 0.0.0.0:8000 --timeout 120 --graceful-timeout 30 --keep-alive 5
     restart: unless-stopped
     expose:
@@ -32,7 +38,7 @@ services:
 
   # --- Celery Worker (tasks only, no beat) ---
   celery:
-    build: .
+    image: ${DOCKER_IMAGE:-oysterbuild-backend}:${IMAGE_TAG:-latest}
     command: >
       celery -A worker.celery_worker.celery worker
       --loglevel=info --concurrency 4 --max-tasks-per-child 200
@@ -67,7 +73,7 @@ services:
 
   # --- Celery Beat (scheduler only — separate process) ---
   celery-beat:
-    build: .
+    image: ${DOCKER_IMAGE:-oysterbuild-backend}:${IMAGE_TAG:-latest}
     command: >
       celery -A worker.celery_worker.celery beat
       --loglevel=info -s /tmp/celerybeat-schedule

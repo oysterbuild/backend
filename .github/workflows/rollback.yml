@@ -1,0 +1,231 @@
+name: Rollback Oysterbuild
+
+# Actions → "Rollback Oysterbuild" → Run workflow
+#   action=list      → show recent deployments in the run summary (changes nothing)
+#   action=rollback  → target=previous | 2-back | specific (+ version: v41, a1b2c3d, full SHA, or git tag v1.4.0)
+#
+# Safety checks run on GitHub BEFORE the server is touched:
+#   target resolves to one image • image exists on Docker Hub • not already running •
+#   warns if never deployed successfully.
+#
+# Rollbacks NEVER touch the database (no upgrade, no downgrade). Newer migrations are
+# only listed in the run summary for information.
+
+run-name: >-
+  ${{ inputs.action == 'list' && 'List deployments' ||
+      format('Rollback to {0}: {1} (by {2})',
+             inputs.target == 'specific' && inputs.version || inputs.target,
+             inputs.reason, github.triggering_actor) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        options: [rollback, list]
+        default: rollback
+      target:
+        description: "Which version to roll back to"
+        type: choice
+        options: [previous, 2-back, specific]
+        default: previous
+      version:
+        description: "Only for target=specific: v41, a1b2c3d, a full SHA, or a git tag like v1.4.0"
+        required: false
+        default: ""
+      reason:
+        description: "Why are you rolling back? (required for rollback, saved in history)"
+        required: false
+        default: ""
+
+jobs:
+  # ─────────────── 1. RESOLVE TARGET + SAFETY CHECKS (server untouched) ───────────────
+  resolve:
+    name: Resolve & check
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.resolve.outputs.proceed }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      number: ${{ steps.resolve.outputs.number }}
+      reason_b64: ${{ steps.resolve.outputs.reason_b64 }}
+
+    steps:
+      - name: Checkout (full history + tags, for SHA/tag lookup and migration diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Read deployment state from server (read-only)
+        env:
+          SSH_KEY: ${{ secrets.PROD_HOSTINGER_SSH_KEY }}
+          HOST: ${{ secrets.PROD_HOSTINGER_HOST }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          SSH="ssh -i $HOME/.ssh/deploy_key -p 22 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 root@$HOST"
+          $SSH 'cat /root/deploy_state/last_good 2>/dev/null || true' > current.txt
+          $SSH 'cat /root/deploy_state/history 2>/dev/null || true' > history.tsv
+          rm -f ~/.ssh/deploy_key
+          echo "Currently running: $(cat current.txt)"
+          echo "History entries: $(awk -F'\t' 'NF>=7' history.tsv | wc -l)"
+
+      - name: Resolve target & run safety checks
+        id: resolve
+        env:
+          ACTION: ${{ inputs.action }}
+          TARGET: ${{ inputs.target }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend
+        run: |
+          set -euo pipefail
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+          CURRENT=$(tr -d '[:space:]' < current.txt)
+
+          fail() {
+            echo "::error::$(printf '%b' "$1" | head -n1)"
+            { echo "### ❌ Rollback blocked"; echo ""; printf '%b\n' "$1"; } >> "$SUMMARY"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+          # Valid history rows, newest first; and successful ones only
+          awk -F'\t' 'NF>=7' history.tsv | tac > all.tsv || true
+          awk -F'\t' '$2=="success"' all.tsv > success.tsv || true
+
+          # ── LIST MODE ──────────────────────────────────────────────
+          if [ "$ACTION" = "list" ]; then
+            {
+              echo "### 📋 Recent deployments"
+              echo ""
+              echo "Currently running: \`${CURRENT:-unknown}\`"
+              echo ""
+              echo "| When (UTC) | Status | Type | Image tag | Deploy # | By | Reason / commit |"
+              echo "|---|---|---|---|---|---|---|"
+              head -n 15 all.tsv | while IFS=$'\t' read -r t s ty tag n a r; do
+                mark=""; [ "$tag" = "$CURRENT" ] && [ "$s" != "failed" ] && mark=" ⬅ running"
+                echo "| $t | $s | $ty | \`$tag\`$mark | $n | $a | ${r//|/\\|} |"
+              done
+              echo ""
+              echo "To roll back: run this workflow with **action=rollback**, **target=specific** and **version** = an image tag or deploy # above."
+            } >> "$SUMMARY"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # ── ROLLBACK MODE ──────────────────────────────────────────
+          REASON=$(printf '%s' "$REASON" | tr '\n\t' '  ' | sed 's/^ *//; s/ *$//')
+          [ -n "$REASON" ] || fail "Please fill in **reason** so the rollback is recorded in history."
+
+          # 1. Resolve target → short-SHA image tag
+          TAG=""
+          case "$TARGET" in
+            previous|2-back)
+              IDX=1; [ "$TARGET" = "2-back" ] && IDX=2
+              TAG=$(awk -F'\t' -v cur="$CURRENT" '$4!=cur && !seen[$4]++ {print $4}' success.tsv | sed -n "${IDX}p")
+              [ -n "$TAG" ] || fail "No earlier successful deployment found in the server history.\nUse **target=specific** with a version (e.g. \`a1b2c3d\`)."
+              ;;
+            specific)
+              V=$(echo "$VERSION" | xargs)
+              V_LC=$(printf '%s' "$V" | tr 'A-F' 'a-f')
+              [ -n "$V" ] || fail "**target=specific** needs a **version**: a deploy # (\`v41\`), commit SHA (\`a1b2c3d\`), or git tag (\`v1.4.0\`)."
+              if [[ "$V" =~ ^v[0-9]+$ ]]; then
+                # Deploy number → look up in history, else read the commit label from the Docker Hub image
+                TAG=$(awk -F'\t' -v n="$V" '$5==n {print $4; exit}' success.tsv)
+                if [ -z "$TAG" ]; then
+                  REV=$(docker buildx imagetools inspect "$IMAGE:$V" \
+                        --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)
+                  [[ "$REV" =~ ^[0-9a-f]{40}$ ]] && TAG="${REV:0:7}"
+                fi
+                [ -n "$TAG" ] || fail "Couldn't find deploy \`$V\` in the server history or on Docker Hub."
+              elif [[ "$V_LC" =~ ^[0-9a-f]{7,40}$ ]] && FULL=$(git rev-parse --verify --quiet "${V_LC}^{commit}"); then
+                TAG="${FULL:0:7}"
+              elif FULL=$(git rev-parse --verify --quiet "refs/tags/${V}^{commit}"); then
+                TAG="${FULL:0:7}"
+              elif [[ "$V_LC" =~ ^[0-9a-f]{7}$ ]]; then
+                TAG="$V_LC"   # not in git history (e.g. rewritten); try the image tag directly
+              else
+                fail "Couldn't resolve \`$V\` to a deploy number, commit SHA, or git tag."
+              fi
+              ;;
+          esac
+
+          NUMBER=$(awk -F'\t' -v t="$TAG" '$4==t && $5!="-" {print $5; exit}' success.tsv)
+          [ -n "$NUMBER" ] || NUMBER="-"
+          WARNINGS=""
+
+          # 2. Not already running
+          [ "$TAG" != "$CURRENT" ] || fail "\`$TAG\` is already the running version."
+
+          # 3. Image exists on Docker Hub
+          docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2>&1 \
+            || fail "Image \`oysterbuild-backend:$TAG\` was not found on Docker Hub (it may predate the Docker Hub setup)."
+
+          # 4. Was it ever deployed successfully?
+          if ! awk -F'\t' -v t="$TAG" '$4==t {found=1} END {exit !found}' success.tsv; then
+            WARNINGS="${WARNINGS}- ⚠️ \`$TAG\` has no successful deploy in the server history. It will still be health-checked.\n"
+          fi
+
+          # 5. Migrations: rollbacks NEVER touch the database. This is informational only.
+          MODE="skip"
+          TGT_FULL=$(git rev-parse --verify --quiet "${TAG}^{commit}" || true)
+          CUR_FULL=""
+          [ -n "$CURRENT" ] && CUR_FULL=$(git rev-parse --verify --quiet "${CURRENT}^{commit}" || true)
+
+          if [ -z "$TGT_FULL" ] || [ -z "$CUR_FULL" ]; then
+            MIG_NOTE="ℹ️ Database is left as-is. (Couldn't compare migrations between \`${CURRENT:-unknown}\` and \`$TAG\`.)"
+          elif git merge-base --is-ancestor "$CUR_FULL" "$TGT_FULL"; then
+            MIG_NOTE="ℹ️ Database is left as-is. \`$TAG\` is newer than the running version; if it has new migrations, run them manually or do a normal deploy instead."
+          else
+            NEW_MIGS=$(git diff --name-only --diff-filter=A "$TGT_FULL" "$CUR_FULL" -- app/alembic/versions | grep '\.py$' || true)
+            if [ -z "$NEW_MIGS" ]; then
+              MIG_NOTE="✅ No migrations were added between \`$TAG\` and \`$CURRENT\`."
+            else
+              MIG_LIST=$(echo "$NEW_MIGS" | sed 's/^/  - `/; s/$/`/')
+              MIG_NOTE="ℹ️ Database is left as-is. These newer migrations stay applied; \`$TAG\` will run against that schema:\n$MIG_LIST"
+            fi
+          fi
+
+          {
+            echo "### ↩️ Rollback plan"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Running now | \`${CURRENT:-unknown}\` |"
+            echo "| Rolling back to | \`$TAG\` ($NUMBER) |"
+            echo "| Migrations | \`$MODE\` |"
+            echo "| Reason | ${REASON//|/\\|} |"
+            echo ""
+            printf '%b\n' "$MIG_NOTE"
+            if [ -n "$WARNINGS" ]; then echo ""; printf '%b' "$WARNINGS"; fi
+          } >> "$SUMMARY"
+
+          {
+            echo "proceed=true"
+            echo "tag=$TAG"
+            echo "number=$NUMBER"
+            echo "reason_b64=$(printf '%s' "rollback: $REASON" | base64 -w0)"
+          } >> "$GITHUB_OUTPUT"
+
+  # ───────────────────────── 2. ROLL BACK (shared deploy steps) ─────────────────────────
+  rollback:
+    name: Roll back
+    needs: resolve
+    if: needs.resolve.outputs.proceed == 'true'
+    uses: ./.github/workflows/_deploy.yml
+    with:
+      image_tag: ${{ needs.resolve.outputs.tag }}
+      deploy_number: ${{ needs.resolve.outputs.number }}
+      deploy_type: rollback
+      migrations: skip # rollbacks never touch the database
+      reason_b64: ${{ needs.resolve.outputs.reason_b64 }}
+    secrets: inherit
