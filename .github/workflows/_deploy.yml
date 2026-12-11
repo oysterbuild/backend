@@ -1,0 +1,216 @@
+name: Deploy (shared)
+
+# Reusable deploy steps, called by production.yml (normal deploys) and rollback.yml (rollbacks).
+# Not run directly. It pulls an image tag from Docker Hub, handles migrations, restarts the
+# services, health-checks the app, rolls back automatically if unhealthy, and records history.
+#
+# Server state lives in /root/deploy_state:
+#   last_good : image tag of the last healthy deploy
+#   history   : tab-separated log, one line per event:
+#               time  status  type  image_tag  deploy_number  actor  reason/commit
+
+on:
+  workflow_call:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (short commit SHA)"
+        required: true
+        type: string
+      deploy_number:
+        description: "Human-friendly deploy number, e.g. v42"
+        required: false
+        type: string
+        default: "-"
+      deploy_type:
+        description: "deploy | rollback"
+        required: true
+        type: string
+      migrations:
+        description: "upgrade (normal deploy) | skip (rollback: database untouched)"
+        required: true
+        type: string
+      reason_b64:
+        description: "Base64 reason / commit message (base64 keeps quotes and newlines safe over SSH)"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.image_tag }} (${{ inputs.deploy_type }})
+    runs-on: ubuntu-latest
+    environment: production
+    # Only one deploy/rollback touches the server at a time; never cancel one midway.
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          TAG: ${{ inputs.image_tag }}
+          DEPLOY_NUMBER: ${{ inputs.deploy_number }}
+          DEPLOY_TYPE: ${{ inputs.deploy_type }}
+          MIGRATIONS: ${{ inputs.migrations }}
+          REASON_B64: ${{ inputs.reason_b64 }}
+          ACTOR: ${{ github.triggering_actor }}
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        with:
+          host: ${{ secrets.PROD_HOSTINGER_HOST }}
+          username: root
+          key: ${{ secrets.PROD_HOSTINGER_SSH_KEY }}
+          port: 22
+          command_timeout: 20m
+          envs: TAG,DEPLOY_NUMBER,DEPLOY_TYPE,MIGRATIONS,REASON_B64,ACTOR,IMAGE,DH_USER,DH_TOKEN
+          script: |
+            set -e
+
+            PROJECT_ROOT="/root/app"
+            DOCKER_DIR="app"
+            STATE_DIR="/root/deploy_state"   # outside the repo so git never wipes it
+            HISTORY="$STATE_DIR/history"
+            REPO_URL="https://${{ secrets.GH_PAT }}@github.com/oysterbuild/backend.git"
+            mkdir -p "$STATE_DIR"
+
+            REASON=$(echo "$REASON_B64" | base64 -d 2>/dev/null | head -n1 | tr '\t' ' ' | cut -c1-120 || true)
+            [ -n "$REASON" ] || REASON="-"
+            [ -n "$DEPLOY_NUMBER" ] || DEPLOY_NUMBER="-"
+
+            record() {  # usage: record <status> <tag> [type]
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$(date -u +%FT%TZ)" "$1" "${3:-$DEPLOY_TYPE}" "$2" "$DEPLOY_NUMBER" "$ACTOR" "$REASON" >> "$HISTORY"
+            }
+
+            if [ -z "$TAG" ]; then
+              echo "❌ No image tag provided"; exit 1
+            fi
+
+            PREV_TAG=$(cat "$STATE_DIR/last_good" 2>/dev/null || echo "")
+            echo "▶ $DEPLOY_TYPE: $IMAGE:$TAG ($DEPLOY_NUMBER) by $ACTOR"
+            echo "  currently running: ${PREV_TAG:-unknown}"
+            echo "  migrations: $MIGRATIONS"
+
+            # ── 1. Log in to Docker Hub & pull image FIRST ────────────────
+            # If the tag doesn't exist, we stop here before touching anything.
+            echo "$DH_TOKEN" | docker login -u "$DH_USER" --password-stdin
+            docker pull "$IMAGE:$TAG"
+
+            # ── 2. Sync repo (docker-compose.yml + Caddyfile from main) ───
+            if [ ! -d "$PROJECT_ROOT" ]; then
+              git clone -b main "$REPO_URL" "$PROJECT_ROOT"
+            fi
+            cd "$PROJECT_ROOT"
+            git remote set-url origin "$REPO_URL"
+            git fetch origin main
+            git reset --hard origin/main
+            cd "$DOCKER_DIR"
+
+            # ── 3. Write .env (secrets + image name/tag) ──────────────────
+            cat > .env <<EOF
+            ASYNC_DATABASE_URL=${{ secrets.PROD_ASYNC_DATABASE_URL }}
+            DATABASE_URL=${{ secrets.PROD_DATABASE_URL }}
+            JWT_SECRET_KEY=${{ secrets.PROD_JWT_SECRET }}
+            JWT_ALGORITHM=${{ secrets.JWT_ALGORITHM }}
+            REDIS_URL=${{ secrets.REDIS_URL }}
+            CLOUDINARY_CLOUD_NAME=${{ secrets.CLOUDINARY_CLOUD_NAME }}
+            CLOUDINARY_API_KEY=${{ secrets.CLOUDINARY_API_KEY }}
+            CLOUDINARY_API_SECRET=${{ secrets.CLOUDINARY_API_SECRET }}
+            RESEND_API_KEY=${{ secrets.RESEND_API_KEY }}
+            RESEND_FROM_EMAIL=${{ secrets.RESEND_FROM_EMAIL }}
+            PAYSTACK_SECRET_KEY=${{ secrets.PROD_PAYSTACK_SECRET_KEY }}
+            PAYSTACK_PUBLIC_KEY=${{ secrets.PROD_PAYSTACK_PUBLIC_KEY }}
+            # STRIPE_SECRET_KEY=${{ secrets.PROD_STRIPE_SECRET_KEY }}
+            # STRIPE_WEBHOOK_SECRET=${{ secrets.PROD_STRIPE_WEBHOOK_SECRET }}
+            ENVIRONMENT=${{ secrets.PROD_ENVIRONMENT }}
+            DOCKER_IMAGE=$IMAGE
+            IMAGE_TAG=$TAG
+            EOF
+
+            # ── 4. Migrations (normal deploys only; rollbacks never touch the DB) ──
+            case "$MIGRATIONS" in
+              upgrade)
+                echo "▶ Running migrations (upgrade head)..."
+                docker compose run --rm --no-deps -T app alembic upgrade head
+                echo "✅ Migrations done"
+                ;;
+              skip)
+                echo "⏭ Skipping migrations (database left untouched)"
+                ;;
+              *)
+                echo "❌ Unknown migrations mode: $MIGRATIONS"; exit 1
+                ;;
+            esac
+
+            # ── 5. Start target version (brief downtime, RAM-safe) ────────
+            echo "▶ Recreating app, celery, celery-beat..."
+            docker compose up -d --no-deps app celery celery-beat
+
+            # ── 6. Health check (up to ~2 minutes) ────────────────────────
+            echo "▶ Waiting for app to become healthy..."
+            STATUS="starting"
+            for i in $(seq 1 24); do
+              STATUS=$(docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q app) 2>/dev/null || echo "missing")
+              echo "  attempt $i: $STATUS"
+              [ "$STATUS" = "healthy" ] && break
+              sleep 5
+            done
+
+            # ── 7. Automatic rollback if unhealthy ────────────────────────
+            if [ "$STATUS" != "healthy" ]; then
+              echo "❌ $TAG failed health check"
+              docker compose logs --tail=50 app || true
+              record failed "$TAG"
+              if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "$TAG" ]; then
+                echo "↩ Restoring $PREV_TAG"
+                sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$PREV_TAG/" .env
+                docker pull "$IMAGE:$PREV_TAG"
+                docker compose up -d --no-deps app celery celery-beat
+                DEPLOY_NUMBER="-" REASON="restored after $TAG failed health check"
+                record restored "$PREV_TAG" auto-rollback
+                echo "↩ Restored $PREV_TAG"
+              else
+                echo "⚠ No previous good version recorded; cannot auto-rollback"
+              fi
+              docker logout || true
+              exit 1
+            fi
+
+            # ── 8. Record success ─────────────────────────────────────────
+            echo "$TAG" > "$STATE_DIR/last_good"
+            record success "$TAG"
+
+            # ── 9. Ensure Caddy is running ────────────────────────────────
+            docker compose up -d --no-deps caddy
+
+            # ── 10. Cleanup (unused images older than 3 days) ─────────────
+            docker image prune -af --filter "until=72h" || true
+            docker logout || true
+            echo "✅ $DEPLOY_TYPE complete: $TAG ($DEPLOY_NUMBER)"
+
+      - name: Summary
+        if: always()
+        env:
+          TAG: ${{ inputs.image_tag }}
+          DEPLOY_NUMBER: ${{ inputs.deploy_number }}
+          DEPLOY_TYPE: ${{ inputs.deploy_type }}
+          MIGRATIONS: ${{ inputs.migrations }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "$JOB_STATUS" = "success" ]; then ICON="✅"; else ICON="❌"; fi
+          {
+            echo "### $ICON $DEPLOY_TYPE → \`$TAG\` ($DEPLOY_NUMBER): $JOB_STATUS"
+            echo ""
+            echo "- Migrations: \`$MIGRATIONS\`"
+            echo "- Triggered by: @${{ github.triggering_actor }}"
+            if [ "$JOB_STATUS" != "success" ]; then
+              echo "- The server restored the previous version automatically if one was recorded. Check the deploy log above."
+            fi
+            if [ "$DEPLOY_TYPE" = "rollback" ] && [ "$JOB_STATUS" = "success" ]; then
+              echo ""
+              echo "> ⚠️ **\`main\` still contains the code you rolled back from.** The next push to \`main\` will deploy it again."
+              echo "> Fix or revert it first, e.g. \`git revert <bad-sha> && git push\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
