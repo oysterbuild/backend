@@ -1,7 +1,7 @@
 name: Deploy Oysterbuild to Hostinger VPS
 
 # Flow: test → build & push image to Docker Hub → deploy (shared steps in _deploy.yml).
-# Each image is tagged with:  <short sha> (e.g. a1b2c3d)  and  v<run number> (e.g. v42)  and  latest
+# Each image is tagged ONLY with its short commit SHA (e.g. a1b2c3d).
 # To roll back, use the "Rollback Oysterbuild" workflow (rollback.yml).
 # The previous build-on-VPS workflow is kept at .github/production.yml.backup
 
@@ -55,18 +55,16 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      number: ${{ steps.meta.outputs.number }}
       message_b64: ${{ steps.meta.outputs.message_b64 }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Compute image tags
+      - name: Compute image tag (short SHA)
         id: meta
         run: |
           echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-          echo "number=v${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "message_b64=$(git log -1 --format=%s | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
@@ -85,14 +83,9 @@ jobs:
           file: ./app/Dockerfile
           platforms: linux/amd64
           push: true
-          provenance: false # single-platform manifest, so labels are easy to read back during rollback
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:${{ steps.meta.outputs.tag }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:${{ steps.meta.outputs.number }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:latest
-          labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.number }}
+          provenance: false
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend:${{ steps.meta.outputs.tag }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -103,8 +96,7 @@ jobs:
     uses: ./.github/workflows/_deploy.yml
     with:
       image_tag: ${{ needs.build.outputs.tag }}
-      deploy_number: ${{ needs.build.outputs.number }}
       deploy_type: deploy
       migrations: upgrade
-      reason_b64: ${{ needs.build.outputs.message_b64 }}
+      note_b64: ${{ needs.build.outputs.message_b64 }}
     secrets: inherit
