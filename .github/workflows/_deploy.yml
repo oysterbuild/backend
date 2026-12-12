@@ -7,7 +7,7 @@ name: Deploy (shared)
 # Server state lives in /root/deploy_state:
 #   last_good : image tag of the last healthy deploy
 #   history   : tab-separated log, one line per event:
-#               time  status  type  image_tag  deploy_number  actor  reason/commit
+#               time  status  type  image_tag  actor  note (commit message / rollback info)
 
 on:
   workflow_call:
@@ -16,11 +16,6 @@ on:
         description: "Image tag to deploy (short commit SHA)"
         required: true
         type: string
-      deploy_number:
-        description: "Human-friendly deploy number, e.g. v42"
-        required: false
-        type: string
-        default: "-"
       deploy_type:
         description: "deploy | rollback"
         required: true
@@ -29,8 +24,8 @@ on:
         description: "upgrade (normal deploy) | skip (rollback: database untouched)"
         required: true
         type: string
-      reason_b64:
-        description: "Base64 reason / commit message (base64 keeps quotes and newlines safe over SSH)"
+      note_b64:
+        description: "Base64 note: commit message or rollback info (base64 keeps quotes and newlines safe over SSH)"
         required: false
         type: string
         default: ""
@@ -50,10 +45,9 @@ jobs:
         uses: appleboy/ssh-action@v1.0.3
         env:
           TAG: ${{ inputs.image_tag }}
-          DEPLOY_NUMBER: ${{ inputs.deploy_number }}
           DEPLOY_TYPE: ${{ inputs.deploy_type }}
           MIGRATIONS: ${{ inputs.migrations }}
-          REASON_B64: ${{ inputs.reason_b64 }}
+          NOTE_B64: ${{ inputs.note_b64 }}
           ACTOR: ${{ github.triggering_actor }}
           IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/oysterbuild-backend
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -64,7 +58,7 @@ jobs:
           key: ${{ secrets.PROD_HOSTINGER_SSH_KEY }}
           port: 22
           command_timeout: 20m
-          envs: TAG,DEPLOY_NUMBER,DEPLOY_TYPE,MIGRATIONS,REASON_B64,ACTOR,IMAGE,DH_USER,DH_TOKEN
+          envs: TAG,DEPLOY_TYPE,MIGRATIONS,NOTE_B64,ACTOR,IMAGE,DH_USER,DH_TOKEN
           script: |
             set -e
 
@@ -75,13 +69,12 @@ jobs:
             REPO_URL="https://${{ secrets.GH_PAT }}@github.com/oysterbuild/backend.git"
             mkdir -p "$STATE_DIR"
 
-            REASON=$(echo "$REASON_B64" | base64 -d 2>/dev/null | head -n1 | tr '\t' ' ' | cut -c1-120 || true)
-            [ -n "$REASON" ] || REASON="-"
-            [ -n "$DEPLOY_NUMBER" ] || DEPLOY_NUMBER="-"
+            NOTE=$(echo "$NOTE_B64" | base64 -d 2>/dev/null | head -n1 | tr '\t' ' ' | cut -c1-120 || true)
+            [ -n "$NOTE" ] || NOTE="-"
 
             record() {  # usage: record <status> <tag> [type]
-              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$(date -u +%FT%TZ)" "$1" "${3:-$DEPLOY_TYPE}" "$2" "$DEPLOY_NUMBER" "$ACTOR" "$REASON" >> "$HISTORY"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$(date -u +%FT%TZ)" "$1" "${3:-$DEPLOY_TYPE}" "$2" "$ACTOR" "$NOTE" >> "$HISTORY"
             }
 
             if [ -z "$TAG" ]; then
@@ -89,7 +82,7 @@ jobs:
             fi
 
             PREV_TAG=$(cat "$STATE_DIR/last_good" 2>/dev/null || echo "")
-            echo "▶ $DEPLOY_TYPE: $IMAGE:$TAG ($DEPLOY_NUMBER) by $ACTOR"
+            echo "▶ $DEPLOY_TYPE: $IMAGE:$TAG by $ACTOR"
             echo "  currently running: ${PREV_TAG:-unknown}"
             echo "  migrations: $MIGRATIONS"
 
@@ -168,7 +161,7 @@ jobs:
                 sed -i "s/^IMAGE_TAG=.*/IMAGE_TAG=$PREV_TAG/" .env
                 docker pull "$IMAGE:$PREV_TAG"
                 docker compose up -d --no-deps app celery celery-beat
-                DEPLOY_NUMBER="-" REASON="restored after $TAG failed health check"
+                NOTE="restored after $TAG failed health check"
                 record restored "$PREV_TAG" auto-rollback
                 echo "↩ Restored $PREV_TAG"
               else
@@ -188,20 +181,19 @@ jobs:
             # ── 10. Cleanup (unused images older than 3 days) ─────────────
             docker image prune -af --filter "until=72h" || true
             docker logout || true
-            echo "✅ $DEPLOY_TYPE complete: $TAG ($DEPLOY_NUMBER)"
+            echo "✅ $DEPLOY_TYPE complete: $TAG"
 
       - name: Summary
         if: always()
         env:
           TAG: ${{ inputs.image_tag }}
-          DEPLOY_NUMBER: ${{ inputs.deploy_number }}
           DEPLOY_TYPE: ${{ inputs.deploy_type }}
           MIGRATIONS: ${{ inputs.migrations }}
           JOB_STATUS: ${{ job.status }}
         run: |
           if [ "$JOB_STATUS" = "success" ]; then ICON="✅"; else ICON="❌"; fi
           {
-            echo "### $ICON $DEPLOY_TYPE → \`$TAG\` ($DEPLOY_NUMBER): $JOB_STATUS"
+            echo "### $ICON $DEPLOY_TYPE → \`$TAG\`: $JOB_STATUS"
             echo ""
             echo "- Migrations: \`$MIGRATIONS\`"
             echo "- Triggered by: @${{ github.triggering_actor }}"
