@@ -21,6 +21,11 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from slowapi.errors import RateLimitExceeded
 from middlewares.limiter import limiter
 
+import helpers.date_helper
+import helpers.file_helper
+import helpers.string_helper
+import helpers.validation_helper
+
 # from utils import cloudinary
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,9 +68,9 @@ app = FastAPI(
     description="API for Oysterbuild",
     version="1.0.0",
     lifespan=lifespan,
-    # docs_url=None if _is_production else "/docs",
-    # redoc_url=None if _is_production else "/redoc",
-    # openapi_url=None if _is_production else "/openapi.json",
+    docs_url=None if _is_production else "/docs",
+    redoc_url=None if _is_production else "/redoc",
+    openapi_url=None if _is_production else "/openapi.json",
 )
 
 # Restrict which hosts can hit your API at all
