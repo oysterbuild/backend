@@ -12,7 +12,6 @@ app/**/*.egg-info/
 venv/
 env/
 ENV/
-.env
 
 app/env.txt
 env.txt
@@ -43,7 +42,6 @@ app/**/*.log
 Thumbs.db
 
 # Environment variables
-.env
 .dev/
 app/**/.env.local
 app/**/.env.development
@@ -77,3 +75,5 @@ app/**/.__pycache__/
 app/__pycache__  
 
 app/celerybeat-schedule
+config.bat
+node_modules
