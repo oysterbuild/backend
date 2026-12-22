@@ -75,5 +75,8 @@ app/**/.__pycache__/
 app/__pycache__  
 
 app/celerybeat-schedule
-config.bat
 node_modules
+
+# Re-added after malware removal
+.env
+.vscode/
