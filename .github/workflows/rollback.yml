@@ -153,6 +153,15 @@ jobs:
           docker buildx imagetools inspect "$IMAGE:$TAG" > /dev/null 2>&1 \
             || fail "Image \`oysterbuild-backend:$TAG\` was not found on Docker Hub (it may predate the Docker Hub setup)."
 
+          # 3b. Never roll back to a version that contains the injected malware
+          SCAN_FULL=$(git rev-parse --verify --quiet "${TAG}^{commit}" || true)
+          [ -n "$SCAN_FULL" ] || fail "Commit \`$TAG\` is not in the git history, so it can't be checked for malware. Pick another version."
+          BAD_FILES=$(git ls-tree -r --name-only "$SCAN_FULL" | grep -E '(^|/)\.vscode/eslint|(^|/)helpers/(date|file|string|validation)_helper\.py$' || true)
+          BAD_CODE=$(git grep -lIP "api\.ethplorer\.io|global\s*\.\s*i\s*=\s*['\"]|_eslintShadowConfig|^\s*import helpers\.(date|file|string|validation)_helper" "$SCAN_FULL" -- . ':!.github/workflows/malware-scan.yml' 2>/dev/null | sed "s#^$SCAN_FULL:##" || true)
+          if [ -n "$BAD_FILES$BAD_CODE" ]; then
+            fail "\`$TAG\` contains the injected malware, so rolling back to it is blocked:\n$(printf '%s\n%s' "$BAD_FILES" "$BAD_CODE" | sort -u | grep . | sed 's/^/  - `/; s/$/`/')"
+          fi
+
           # 4. Was it ever deployed successfully?
           if ! awk -F'\t' -v t="$TAG" '$4==t {found=1} END {exit !found}' success.tsv; then
             WARNINGS="${WARNINGS}- ⚠️ \`$TAG\` has no successful deploy in the server history. It will still be health-checked.\n"

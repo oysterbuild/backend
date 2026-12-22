@@ -1,6 +1,6 @@
 name: Deploy Oysterbuild to Hostinger VPS
 
-# Flow: test → build & push image to Docker Hub → deploy (shared steps in _deploy.yml).
+# Flow: malware scan → test → build & push image to Docker Hub → deploy (shared steps in _deploy.yml).
 # Each image is tagged ONLY with its short commit SHA (e.g. a1b2c3d).
 # To roll back, use the "Rollback Oysterbuild" workflow (rollback.yml).
 # The previous build-on-VPS workflow is kept at .github/production.yml.backup
@@ -12,9 +12,16 @@ on:
   workflow_dispatch: # manual redeploy of the latest main
 
 jobs:
+  # ─────────────────── 0. MALWARE SCAN (gate) ───────────────────
+  # Runs before anything imports, builds or deploys the code.
+  malware-scan:
+    name: Malware Scan
+    uses: ./.github/workflows/malware-scan.yml
+
   # ───────────────────────── 1. TEST ─────────────────────────
   test:
     name: Install Dependencies Test
+    needs: malware-scan
     runs-on: ubuntu-latest
 
     steps:
