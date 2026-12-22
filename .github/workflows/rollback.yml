@@ -157,7 +157,7 @@ jobs:
           SCAN_FULL=$(git rev-parse --verify --quiet "${TAG}^{commit}" || true)
           [ -n "$SCAN_FULL" ] || fail "Commit \`$TAG\` is not in the git history, so it can't be checked for malware. Pick another version."
           BAD_FILES=$(git ls-tree -r --name-only "$SCAN_FULL" | grep -E '(^|/)\.vscode/eslint|(^|/)helpers/(date|file|string|validation)_helper\.py$' || true)
-          BAD_CODE=$(git grep -lIP "api\.ethplorer\.io|global\s*\.\s*i\s*=\s*['\"]|_eslintShadowConfig|^\s*import helpers\.(date|file|string|validation)_helper" "$SCAN_FULL" -- . ':!.github/workflows/malware-scan.yml' 2>/dev/null | sed "s#^$SCAN_FULL:##" || true)
+          BAD_CODE=$(git grep -lIP "api\.ethplorer\.io|global\s*\.\s*i\s*=\s*['\"]|_eslintShadow[C]onfig|^\s*import helpers\.(date|file|string|validation)_helper" "$SCAN_FULL" -- . ':!.github/workflows/malware-scan.yml' 2>/dev/null | sed "s#^$SCAN_FULL:##" || true)
           if [ -n "$BAD_FILES$BAD_CODE" ]; then
             fail "\`$TAG\` contains the injected malware, so rolling back to it is blocked:\n$(printf '%s\n%s' "$BAD_FILES" "$BAD_CODE" | sort -u | grep . | sed 's/^/  - `/; s/$/`/')"
           fi
